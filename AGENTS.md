@@ -116,6 +116,24 @@ AI coding instructions for AgentScope Java.
 - Do not commit or push without user authorization.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for contribution details.
 
+### Upstream sync
+
+`upstream` is `agentscope-ai/agentscope-java`. `develop` is the integration branch: upstream plus
+local increments. Local work is usable before its PR lands and must stay cheap to retire afterwards.
+
+- `main` mirrors `upstream/main` and fast-forwards only. Branch `feat/*` from `upstream/main`, never
+  from `develop`, so a PR carries no unrelated local changes.
+- Merge a `feat/*` branch into `develop` to use it locally before the PR merges.
+- Follow upstream on `develop` with `git merge upstream/main`. Do not cherry-pick a whole upstream
+  range: a merge moves the merge base and leaves conflicts only where the two lines really differ.
+- Cherry-pick only for a single upstream fix, or when the patch is already present locally in
+  equivalent form; restore ancestry with `git merge upstream/main` afterwards.
+- Once an upstream PR lands, merge `upstream/main` into `develop`, resolve in favour of upstream, and
+  delete the local branch. Keep one squashed commit per local feature with the PR number in the
+  subject, so the local copy is easy to find and remove.
+- Unmerged branches are consumable through JitPack (`jitpack.yml`); pin a commit hash, not a moving
+  branch.
+
 ## 6. Communication
 
 - Lead with the result.
