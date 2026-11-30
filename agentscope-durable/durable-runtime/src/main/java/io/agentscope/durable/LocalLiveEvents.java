@@ -237,6 +237,18 @@ final class LocalLiveEvents implements LiveEvents {
         recent.remove(new ThreadRef(session, threadId));
     }
 
+    @Override
+    public void clearMessages(SessionKey session, String threadId) {
+        if (session == null || threadId == null) return;
+        var buffer = recent.get(new ThreadRef(session, threadId));
+        if (buffer == null) return;
+        synchronized (buffer) {
+            buffer.blocks.clear();
+            buffer.dropped.clear();
+            buffer.chars = 0;
+        }
+    }
+
     private void remember(LiveEvent event) {
         if (event.threadId() == null) return;
         try {
@@ -262,7 +274,14 @@ final class LocalLiveEvents implements LiveEvents {
                     }
                     if (event.stepId() != null) buffer.stepId = event.stepId();
                     switch (event.type()) {
-                        case "message.delta", "tool.arguments.delta" -> accumulate(buffer, event);
+                        case "message.delta", "tool.arguments.delta" -> {
+                            // Reasoning stays in the window on purpose: a reconnect must replay the
+                            // whole Step in its original order (thinking, then text, then tool).
+                            // Committed frames arrive after the window, so dropping reasoning here
+                            // made it show up after the text it belongs to. The adapter suppresses
+                            // the duplicate committed reasoning by id.
+                            accumulate(buffer, event);
+                        }
                         case "tool.output.delta" -> {
                             if (event.data().path("data").asText("").length()
                                     > TOOL_OUTPUT_MAX_CHARS) break;

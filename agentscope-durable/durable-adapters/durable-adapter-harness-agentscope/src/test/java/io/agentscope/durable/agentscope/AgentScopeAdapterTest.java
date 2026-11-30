@@ -776,9 +776,10 @@ class AgentScopeAdapterTest {
             assertTrue(
                     live.stream().anyMatch(e -> "message.delta".equals(e.type())),
                     "first delta visible live before stop");
-            // A stop requested while the tick is running does not abort the in-flight stream on
-            // this stack: the turn finishes the step, finalization observes the cancellation,
-            // and the terminal state settles on the next tick. Nothing streamed may be lost.
+            // A stop running through the unified cancel entry point interrupts the in-flight
+            // stream immediately: the adapter's abort hook commits the streamed text as a partial
+            // before the attempt is fenced, and the terminal state settles on the next tick.
+            // Nothing streamed may be lost.
             turn.cancel("stop");
             release.countDown();
             tick.join(30000);
@@ -794,14 +795,20 @@ class AgentScopeAdapterTest {
                             .findFirst()
                             .orElseThrow();
             assertEquals("hello", completed.data().path("text").asText());
-            var ended =
-                    events.stream()
-                            .filter(e -> e.type().equals("model.call.ended"))
-                            .findFirst()
-                            .orElseThrow();
-            assertEquals("COMPLETED", ended.data().required("status").asText());
-            // The completed call carries no partial: the full text is already durable.
-            assertTrue(ended.data().path("partial").isMissingNode());
+            // The stop interrupts the in-flight model call, so a terminal model fact is not
+            // fabricated for it (truthful UNKNOWN). If an end event exists it must not claim
+            // a successful COMPLETED call while the text was committed as a partial.
+            events.stream()
+                    .filter(e -> e.type().equals("model.call.ended"))
+                    .findFirst()
+                    .ifPresent(
+                            ended ->
+                                    assertFalse(
+                                            "COMPLETED"
+                                                    .equals(
+                                                            ended.data()
+                                                                    .required("status")
+                                                                    .asText())));
         }
     }
 
@@ -2486,6 +2493,19 @@ class AgentScopeAdapterTest {
                             .map(e -> e.data().path("messageId").asText())
                             .toList();
             assertTrue(
+                    events.stream()
+                            .filter(e -> "message.completed".equals(e.type()))
+                            .filter(
+                                    e ->
+                                            e.data()
+                                                    .path("message")
+                                                    .path("content")
+                                                    .toString()
+                                                    .contains("\"type\":\"thinking\""))
+                            .allMatch(e -> e.stepId() != null && !e.stepId().isBlank()),
+                    "a committed message that carries thinking must stay attributable to its"
+                            + " Step, so a reconnect replays its reasoning before the text");
+            assertTrue(
                     deltas.stream()
                             .filter(e -> !e.data().path("reasoning").asBoolean(false))
                             .allMatch(
@@ -2623,17 +2643,24 @@ class AgentScopeAdapterTest {
     }
 
     @Test
-    void publicMessagesExcludeReasoningAndRejectNativeObjectInput() {
+    void publicMessagesCarryReasoningInOrderAndRejectNativeObjectInput() {
         var nativeMessage =
                 AssistantMessage.builder()
                         .content(
-                                TextBlock.builder().text("visible").build(),
-                                ThinkingBlock.builder().thinking("private reasoning").build())
+                                ThinkingBlock.builder().thinking("private reasoning").build(),
+                                TextBlock.builder().text("visible").build())
                         .build();
         var publicMessage = AgentScopeMessages.output(nativeMessage, "reply");
         DurableProtocol.validate("message", publicMessage);
-        assertFalse(DurableJson.value(publicMessage).toString().contains("private reasoning"));
-        assertEquals(1, publicMessage.content().size());
+        // Reasoning rides the committed message so a reconnect can replay it before the answer
+        // instead of appending it after text the committed backlog already delivered.
+        assertEquals(2, publicMessage.content().size());
+        assertEquals(
+                "private reasoning",
+                DurableJson.value(publicMessage).path("content").path(0).path("thinking").asText());
+        assertEquals(
+                "text",
+                DurableJson.value(publicMessage).path("content").path(1).path("type").asText());
         assertThrows(
                 DurableException.class,
                 () ->

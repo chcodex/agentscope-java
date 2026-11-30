@@ -148,7 +148,7 @@ waiting conditions again. Pause and completion compete transactionally; cancella
 ## 4. Operations, public messages and events
 
 Input is `{schemaVersion, content[]}`; Message is `{schemaVersion, messageId, role, content[]}`.
-Content supports text/image/audio/video with URL/base64 sources; a URL does not promise upload/access.
+Content supports text/thinking/image/audio/video with URL/base64 sources; a URL does not promise upload/access. An assistant message carries its reasoning as thinking content ordered before the answer, so a reconnect replays it with the committed message.
 PublicEvent has schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/occurredAt/type/data.
 occurredAt is the storage transaction timestamp in Unix milliseconds and stays the same during replay.
 runId/stepId are null when inapplicable; task admission does not invent invocation identity, and Step events identify their Run. sequence is a decimal

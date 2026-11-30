@@ -52,7 +52,7 @@ final class AgentScopeMessageEvents {
 
     private record Step(String messageId, String phase) {}
 
-    private record Reference(String messageId, long attempt) {}
+    private record Reference(String messageId, long attempt, String stepId) {}
 
     private record Version(long attempt, long revision, String replyId, String completedHash) {}
 
@@ -125,7 +125,7 @@ final class AgentScopeMessageEvents {
                     && collecting.attempt() == previous.attempt()) return Output.none();
             long attempt = previous == null ? 1 : Math.addExact(previous.attempt(), 1);
             versions.put(id, new Version(attempt, 0, null, null));
-            calls.put(callId, new Reference(id, attempt));
+            calls.put(callId, new Reference(id, attempt, stepId));
         } else if ("model/response".equals(event.type())) {
             var reference = calls.get(data.path("modelCallId").asText());
             String responseId = data.path("responseId").asText("");
@@ -217,7 +217,15 @@ final class AgentScopeMessageEvents {
             versions.put(id, version);
             var output = payload(id, version, message.getTextContent());
             output.set("message", DurableJson.value(publicMessage));
-            return Output.durable(event(event, "message.completed", output));
+            // The native fact carries no step id. Prefer the model call's step (the live preview
+            // this message supersedes, resolved against the machine that just saw the batch);
+            // fall back to matching by message id only for committed assistant messages. A
+            // run/output is run-scoped and must not be attributed to a Step at all.
+            String ownedStepId =
+                    "run/output".equals(event.type())
+                            ? null
+                            : stepIdOfModelCall(data.path("modelCallId").asText(), id);
+            return Output.durable(event(event, "message.completed", output, ownedStepId));
         }
         return Output.none();
     }
@@ -241,12 +249,29 @@ final class AgentScopeMessageEvents {
     }
 
     private static EventInput event(JournalEvent source, String type, ObjectNode data) {
-        return new EventInput(
-                source.eventId(),
-                type,
-                data,
-                source.executionRunId(),
-                (String) source.data().get("stepId"));
+        return event(source, type, data, (String) source.data().get("stepId"));
+    }
+
+    private static EventInput event(
+            JournalEvent source, String type, ObjectNode data, String stepId) {
+        return new EventInput(source.eventId(), type, data, source.executionRunId(), stepId);
+    }
+
+    /**
+     * Step a committed assistant message belongs to, or null when run-scoped/unresolvable.
+     *
+     * <p>The model call reference carries its exact Step. A message id is derived from the
+     * iteration and is reused across retries/replays, so matching it against the whole turn's
+     * steps can pick a stale, already-finished Step. Fall back only when no call reference exists.
+     */
+    private String stepIdOfModelCall(String modelCallId, String messageId) {
+        if (modelCallId != null && !modelCallId.isBlank()) {
+            var reference = calls.get(modelCallId);
+            if (reference != null) return reference.stepId();
+        }
+        for (var entry : steps.entrySet())
+            if (entry.getValue().messageId().equals(messageId)) return entry.getKey();
+        return null;
     }
 
     private static LiveEventInput live(JournalEvent source, String type, ObjectNode data) {

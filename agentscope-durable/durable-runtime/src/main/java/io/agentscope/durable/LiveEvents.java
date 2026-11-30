@@ -61,6 +61,13 @@ public interface LiveEvents {
     default void clear(SessionKey session, String threadId) {}
 
     /**
+     * Forget the accumulated text/thinking previews of a Thread while keeping tool output
+     * previews. Called when a Step's message is committed: replaying those previews afterwards
+     * would deliver content that the committed message already carries, under a different id.
+     */
+    default void clearMessages(SessionKey session, String threadId) {}
+
+    /**
      * Subscribes for one Thread and first replays the recent live events still held in memory, so
      * a reconnect can resume the current partial message without committing every delta. The
      * replay is best effort and process-local, exactly like {@link #publish}.

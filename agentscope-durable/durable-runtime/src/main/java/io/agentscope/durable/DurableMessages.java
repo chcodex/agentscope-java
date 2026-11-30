@@ -22,20 +22,28 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 
-/** Public content only. Native reasoning, tool bookkeeping and checkpoints stay in the adapter. */
+/** Public content only. Tool bookkeeping and checkpoints stay in the adapter; reasoning rides
+ * the committed message so a reconnect can replay it in order. */
 public final class DurableMessages {
     private DurableMessages() {}
 
     @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
     @JsonSubTypes({
         @JsonSubTypes.Type(value = Text.class, name = "text"),
+        @JsonSubTypes.Type(value = Thinking.class, name = "thinking"),
         @JsonSubTypes.Type(value = Image.class, name = "image"),
         @JsonSubTypes.Type(value = Audio.class, name = "audio"),
         @JsonSubTypes.Type(value = Video.class, name = "video")
     })
-    public sealed interface Content permits Text, Image, Audio, Video {}
+    public sealed interface Content permits Text, Thinking, Image, Audio, Video {}
 
     public record Text(String text) implements Content {}
+
+    /**
+     * Reasoning text the model produced before its answer. It travels on the committed stream so a
+     * reconnect can replay it in its original position relative to the answer text.
+     */
+    public record Thinking(String thinking) implements Content {}
 
     public record Image(Source source) implements Content {}
 

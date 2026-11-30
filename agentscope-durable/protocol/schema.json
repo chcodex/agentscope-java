@@ -626,6 +626,22 @@
           "additionalProperties": false,
           "required": [
             "type",
+            "thinking"
+          ],
+          "properties": {
+            "type": {
+              "const": "thinking"
+            },
+            "thinking": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
             "source"
           ],
           "properties": {

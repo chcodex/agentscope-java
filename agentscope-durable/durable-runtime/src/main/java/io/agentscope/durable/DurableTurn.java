@@ -194,7 +194,12 @@ public final class DurableTurn {
     }
 
     public CommandReceipt cancel(String requestId) {
-        return control(requestId, ControlKind.CANCEL, null, null, 0);
+        CommandReceipt receipt = control(requestId, ControlKind.CANCEL, null, null, 0);
+        // A unified cancellation entry point: after the durable cancel is recorded, stop the local
+        // attempt (run the adapter's abort hook, then fence/interrupt) when this process owns it.
+        // A remote deployment has no local Active and cancelLocal is a no-op.
+        thread.runtime().cancelLocal(thread.key(), id);
+        return receipt;
     }
 
     public CommandReceipt respond(String requestId, String interactionId, JsonNode response) {

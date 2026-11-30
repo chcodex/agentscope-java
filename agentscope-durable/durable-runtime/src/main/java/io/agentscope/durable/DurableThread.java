@@ -52,6 +52,10 @@ public final class DurableThread {
         return key;
     }
 
+    DurableRuntime runtime() {
+        return runtime;
+    }
+
     public DurableSession session() {
         return session;
     }

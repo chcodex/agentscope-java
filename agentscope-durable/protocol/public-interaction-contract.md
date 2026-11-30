@@ -127,7 +127,7 @@ PAUSE 的回执只确认意图已受理，需观察 PAUSED 才确认调用停止
 ## 4. 操作—消息—事件闭环
 
 Input 为 `{schemaVersion, content[]}`，Message 为 `{schemaVersion, messageId, role, content[]}`。
-内容支持 text/image/audio/video，媒体 source 为 URL/base64；URL 是引用，不承诺已上传或可访问。
+内容支持 text/thinking/image/audio/video，媒体 source 为 URL/base64；URL 是引用，不承诺已上传或可访问。assistant 消息的 thinking 为其推理文本，按顺序排在正文之前，重连时随已提交消息一起回放。
 PublicEvent 包含 schemaVersion/eventId/session/threadId/turnId/runId/stepId/sequence/cursor/occurredAt/type/data。
 occurredAt 是存储事务的 Unix 毫秒时间，事件重放沿用原值。
 runId/stepId 按适用性为 null；任务受理不伪造执行身份，Step 事件必须关联所属 Run。

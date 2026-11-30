@@ -202,6 +202,65 @@ class LocalLiveEventsTest {
         }
     }
 
+    @Test
+    void committingAStepDropsItsTextPreviewsButKeepsToolOutput() throws Exception {
+        // A committed assistant message already carries this text; replaying the preview
+        // afterwards would show it twice under a different id.
+        var events = new LocalLiveEvents();
+        events.publish(live("main", "step-1", "hello"));
+        events.publish(output("main", "step-1", 1));
+        events.clearMessages(session, "main");
+        var received = new ArrayList<LiveEvent>();
+        try (var ignored = events.subscribe(session, "main", received::add)) {
+            assertEquals(1, received.size());
+            assertEquals("tool.output.delta", received.get(0).type());
+        }
+    }
+
+    @Test
+    void reasoningIsReplayedBeforeTheStepsTextOnReconnect() throws Exception {
+        // A reconnect must see the Step in its original order. Committed frames arrive after the
+        // window, so dropping reasoning here would make thinking appear after its own text.
+        var events = new LocalLiveEvents();
+        events.publish(reasoning("main", "step-1", "think"));
+        events.publish(live("main", "step-1", "answer"));
+        var received = new ArrayList<LiveEvent>();
+        try (var ignored = events.subscribe(session, "main", received::add)) {
+            assertEquals(
+                    List.of("message.delta", "message.delta"),
+                    received.stream().map(LiveEvent::type).toList());
+            assertEquals(
+                    true,
+                    received.get(0).data().path("reasoning").asBoolean(false),
+                    "thinking is replayed first");
+            assertEquals(
+                    false,
+                    received.get(1).data().path("reasoning").asBoolean(false),
+                    "text follows its thinking");
+        }
+    }
+
+    private LiveEvent reasoning(String threadId, String stepId, String text) {
+        return new LiveEvent(
+                "1",
+                "event-reasoning-" + stepId,
+                session,
+                threadId,
+                "turn-1",
+                "run-1",
+                stepId,
+                1,
+                "message.delta",
+                DurableJson.value(
+                        Map.of(
+                                "messageId",
+                                "thinking:" + stepId,
+                                "reasoning",
+                                true,
+                                "text",
+                                text)));
+    }
+
     private static List<String> texts(List<LiveEvent> events) {
         return events.stream().map(event -> event.data().path("text").asText()).toList();
     }

@@ -79,4 +79,72 @@ class InvocationRecorderExportTest {
         assertTrue(secondAccepted.await(5, TimeUnit.SECONDS));
         assertEquals(List.of("test/first", "test/second"), accepted);
     }
+
+    @Test
+    void failedDrainIsRetriedInsteadOfDropped() throws InterruptedException {
+        ThreadJournal log =
+                new InMemoryThreadJournalStore()
+                        .open(new ThreadKey("user-1", "agent-1", "session-1", "main"), null);
+        CountDownLatch delivered = new CountDownLatch(1);
+        List<String> accepted = new CopyOnWriteArrayList<>();
+        var failOnce = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        JournalExportSink sink =
+                new JournalExportSink() {
+                    @Override
+                    public String name() {
+                        return "retry-sink";
+                    }
+
+                    @Override
+                    public void accept(JournalEvent event) {
+                        if (failOnce.compareAndSet(true, false)) {
+                            throw new RuntimeException("simulated drain failure");
+                        }
+                        accepted.add(event.type());
+                        delivered.countDown();
+                    }
+                };
+
+        InvocationRecorder recorder = new InvocationRecorder(log, "turn-1", "run-1", sink);
+        recorder.append("test/retry", Map.of("n", 1), false);
+        recorder.flushNow();
+
+        // First drain attempt fails; the backoff redrive (2s) must still deliver afterwards.
+        assertTrue(delivered.await(15, TimeUnit.SECONDS));
+        assertEquals(List.of("test/retry"), accepted);
+        recorder.close();
+    }
+
+    @Test
+    void closeFlushesTheExportTail() throws InterruptedException {
+        ThreadJournal log =
+                new InMemoryThreadJournalStore()
+                        .open(new ThreadKey("user-1", "agent-1", "session-1", "main"), null);
+        CountDownLatch flushed = new CountDownLatch(1);
+
+        JournalExportSink sink =
+                new JournalExportSink() {
+                    @Override
+                    public String name() {
+                        return "close-sink";
+                    }
+
+                    @Override
+                    public void accept(JournalEvent event) {}
+
+                    @Override
+                    public void flush() {
+                        flushed.countDown();
+                    }
+                };
+
+        InvocationRecorder recorder = new InvocationRecorder(log, "turn-1", "run-1", sink);
+        recorder.append("test/tail", Map.of("n", 1), false);
+        recorder.flushNow();
+        recorder.close();
+
+        // A parked turn produces no further commits, so close() must push the tail itself.
+        assertTrue(flushed.await(5, TimeUnit.SECONDS));
+    }
 }

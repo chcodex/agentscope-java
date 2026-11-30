@@ -51,6 +51,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
@@ -82,6 +83,18 @@ public final class InvocationRecorder {
 
     private final AtomicBoolean exporting = new AtomicBoolean();
     private final AtomicBoolean exportRequested = new AtomicBoolean();
+
+    /**
+     * Consecutive export drain failures. A parked (WAITING) turn produces no further commits, so
+     * dropping the request after one failure would leave the projection behind until the next
+     * resume; redrive with backoff instead, then park the demand for the next trigger.
+     */
+    private final AtomicInteger exportFailures = new AtomicInteger();
+
+    /** A backoff redrive is already waiting; further failures must not stack another one. */
+    private final AtomicBoolean exportRetryScheduled = new AtomicBoolean();
+
+    private static final int EXPORT_MAX_RETRIES = 5;
     private static final Duration LEASE = Duration.ofMinutes(2);
 
     /**
@@ -700,24 +713,122 @@ public final class InvocationRecorder {
         if (exporter == null) return;
         exportRequested.set(true);
         if (!exporting.compareAndSet(false, true)) return;
-        JournalSchedulers.maintenance()
-                .schedule(
-                        () -> {
-                            try {
-                                // A commit that arrives while a drain is running must not be
-                                // dropped: keep draining until no request is left, or the final
-                                // events of a run wait for a retry after the heartbeat is gone.
-                                while (exportRequested.compareAndSet(true, false)) exporter.drain();
-                            } catch (RuntimeException error) {
-                                exportRequested.set(false);
-                                LOGGER.warn(
-                                        "Committed session export pending retry: {}",
-                                        error.toString());
-                            } finally {
-                                exporting.set(false);
-                                if (exportRequested.get()) exportCommitted();
-                            }
-                        });
+        try {
+            JournalSchedulers.maintenance().schedule(this::drainExport);
+        } catch (RuntimeException rejected) {
+            // A rejected/closed scheduler must not latch exporting forever: every later commit
+            // would then only set the demand and return, stalling projection permanently. Redrive
+            // through the timer scheduler (independent of maintenance) so the demand is consumed
+            // even if this was the last commit (e.g. close()).
+            exporting.set(false);
+            LOGGER.warn("Committed session export schedule rejected: {}", rejected.toString());
+            if (exportRetryScheduled.compareAndSet(false, true)) {
+                try {
+                    JournalSchedulers.timer()
+                            .schedule(
+                                    () -> {
+                                        exportRetryScheduled.set(false);
+                                        exportCommitted();
+                                    },
+                                    1,
+                                    TimeUnit.SECONDS);
+                } catch (RuntimeException timerRejected) {
+                    exportRetryScheduled.set(false);
+                    LOGGER.warn(
+                            "Committed session export redrive rejected: {}",
+                            timerRejected.toString());
+                }
+            }
+        }
+    }
+
+    private void drainExport() {
+        long startNanos = System.nanoTime();
+        boolean giveUp = false;
+        try {
+            // A commit that arrives while a drain is running must not be dropped: keep
+            // draining until no request is left.
+            drainLoop();
+            // Push whatever the sink buffered (e.g. a parked turn's tail below the last
+            // flush boundary). This is the asynchronous counterpart of the close path: the
+            // backend report must never wait for projection export, so this runs here and
+            // not under the recorder lock.
+            exporter.flush();
+            exportFailures.set(0);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            if (elapsedMs > 5000) {
+                // Attribution for parked-turn latency: a slow drain here delays nothing on the
+                // completion path (it is async), but it tells us the projection is the
+                // bottleneck when the history lags the live stream.
+                LOGGER.warn("Committed session export took {}ms", elapsedMs);
+            }
+        } catch (RuntimeException error) {
+            // The while-loop above already consumed this round's demand. A parked (WAITING)
+            // turn produces no further commits, so without a redrive the projection would lag
+            // until the next resume. Redrive with backoff; a concurrent commit still redrives
+            // immediately through the finally block below, and the delayed task degrades to a
+            // cheap no-op drain then.
+            int failures = exportFailures.incrementAndGet();
+            if (failures <= EXPORT_MAX_RETRIES && exportRetryScheduled.compareAndSet(false, true)) {
+                long delaySecs = 1L << Math.min(failures, 5);
+                LOGGER.warn(
+                        "Committed session export failed (attempt {}), retrying in {}s: {}",
+                        failures,
+                        delaySecs,
+                        error.toString());
+                try {
+                    JournalSchedulers.timer()
+                            .schedule(
+                                    () -> {
+                                        exportRetryScheduled.set(false);
+                                        exportRequested.set(true);
+                                        exportCommitted();
+                                    },
+                                    delaySecs,
+                                    TimeUnit.SECONDS);
+                } catch (RuntimeException rejected) {
+                    exportRetryScheduled.set(false);
+                    LOGGER.warn("Committed session export retry rejected: {}", rejected.toString());
+                }
+            } else if (failures > EXPORT_MAX_RETRIES) {
+                LOGGER.warn(
+                        "Committed session export gave up after {} attempts;"
+                                + " scheduling a slow redrive: {}",
+                        failures,
+                        error.toString());
+                // drainLoop() consumed this round's demand. Keeping only the flag would strand
+                // the tail when the turn is closed/parked and produces no further commit. Arrange
+                // a low-frequency redrive so eventual delivery does not depend on a later commit,
+                // while giveUp stops the finally block from spinning immediately.
+                exportFailures.set(0);
+                exportRequested.set(true);
+                giveUp = true;
+                if (exportRetryScheduled.compareAndSet(false, true)) {
+                    try {
+                        JournalSchedulers.timer()
+                                .schedule(
+                                        () -> {
+                                            exportRetryScheduled.set(false);
+                                            exportRequested.set(true);
+                                            exportCommitted();
+                                        },
+                                        60,
+                                        TimeUnit.SECONDS);
+                    } catch (RuntimeException rejected) {
+                        exportRetryScheduled.set(false);
+                        // No scheduler left to consume the demand (shutdown in progress). Keeping
+                        // it pending would strand a flag nobody can drain; clear it explicitly.
+                        exportRequested.set(false);
+                        LOGGER.warn(
+                                "Committed session export slow redrive rejected: {}",
+                                rejected.toString());
+                    }
+                }
+            }
+        } finally {
+            exporting.set(false);
+            if (!giveUp && exportRequested.get()) exportCommitted();
+        }
     }
 
     /** Explicit acknowledged boundary for existing synchronous domain mutation code. */
@@ -1119,6 +1230,11 @@ public final class InvocationRecorder {
                 heartbeat.dispose();
                 cancelDelayedFlush();
             }
+            // Hand the tail to the async drain instead of pushing it synchronously: the
+            // backend completion report must not wait for projection export (a slow drain
+            // here stalls the turn's terminal frame by minutes). Retries and the next
+            // commit still guarantee delivery.
+            exportCommitted();
             try {
                 log.release(writer);
             } catch (RuntimeException error) {
@@ -1129,6 +1245,10 @@ public final class InvocationRecorder {
         } finally {
             writerLock.unlock();
         }
+    }
+
+    private void drainLoop() {
+        while (exportRequested.compareAndSet(true, false)) exporter.drain();
     }
 
     /** Capture only runtime facts that are not already captured at the model/tool boundary. */

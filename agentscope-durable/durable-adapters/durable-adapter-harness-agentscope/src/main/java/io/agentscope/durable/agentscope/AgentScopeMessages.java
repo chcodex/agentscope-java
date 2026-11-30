@@ -24,6 +24,7 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.message.VideoBlock;
@@ -74,6 +75,8 @@ final class AgentScopeMessages {
         for (var block : blocks) {
             if (block instanceof TextBlock text)
                 content.add(new DurableMessages.Text(text.getText()));
+            else if (block instanceof ThinkingBlock thinking)
+                content.add(new DurableMessages.Thinking(thinking.getThinking()));
             else if (block instanceof ImageBlock image)
                 content.add(new DurableMessages.Image(source(image.getSource())));
             else if (block instanceof AudioBlock audio)

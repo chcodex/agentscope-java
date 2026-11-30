@@ -136,6 +136,10 @@ public final class DurableRuntime implements AutoCloseable {
         volatile Thread thread;
         volatile Lease lease;
         volatile boolean invoking;
+
+        /** Adapter-registered local stop hook: commit partial output / dispose model streams. */
+        volatile Runnable localAbort;
+
         Active next;
         boolean wakeAgain;
         boolean acknowledge;
@@ -672,7 +676,23 @@ public final class DurableRuntime implements AutoCloseable {
     private void interruptActive(ThreadKey key, Active invocation, boolean onlyWhileInvoking) {
         synchronized (active) {
             if (active.get(key) != invocation || onlyWhileInvoking && !invocation.invoking) return;
+        }
+        // Run the adapter's local stop hook before fencing: once stopped/interrupt is set, every
+        // journal write is rejected, so partial output must be committed first.
+        runLocalAbort(invocation);
+        synchronized (active) {
+            if (active.get(key) != invocation) return;
             if (invocation.stopped.compareAndSet(false, true)) invocation.thread.interrupt();
+        }
+    }
+
+    private static void runLocalAbort(Active invocation) {
+        Runnable abort = invocation.localAbort;
+        if (abort == null) return;
+        try {
+            abort.run();
+        } catch (RuntimeException ignored) {
+            // Best effort: a broken stop hook must not prevent fencing the invocation.
         }
     }
 
@@ -919,7 +939,12 @@ public final class DurableRuntime implements AutoCloseable {
                             .noneMatch(signal -> signal.key().equals(wait.key()))) return;
             var context =
                     new HarnessContext(
-                            backend, lease, activeCall.stopped, liveEvents, () -> !accepting.get());
+                            backend,
+                            lease,
+                            activeCall.stopped,
+                            liveEvents,
+                            () -> !accepting.get(),
+                            abort -> activeCall.localAbort = abort);
             activeCall.invoking = true;
             adapter(frame.definition()).execute(context);
             activeCall.invoking = false;
@@ -1165,6 +1190,24 @@ public final class DurableRuntime implements AutoCloseable {
                             "Durable error callback failed",
                             reportingError);
         }
+    }
+
+    /** Interrupt the local execution of a Turn after its durable cancel has been requested. */
+    public void cancelLocal(ThreadKey key, String turnId) {
+        Active invocation = active.get(key);
+        if (invocation == null && turnId != null) {
+            for (Active candidate : active.values()) {
+                if (candidate.lease != null && turnId.equals(candidate.lease.turnId())) {
+                    invocation = candidate;
+                    break;
+                }
+            }
+        }
+        if (invocation == null) return;
+        runLocalAbort(invocation);
+        invocation.stopped.set(true);
+        Thread thread = invocation.thread;
+        if (thread != null) thread.interrupt();
     }
 
     @Override

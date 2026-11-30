@@ -553,6 +553,12 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (!hasAppliedInput(log, frame.turn().turnId(), frame.turn().inputMessageId()))
             input.add(AgentScopeMessages.input(frame.input(), frame.turn().inputMessageId()));
         log.consuming(consumed);
+        // Register the framework-level stop hook. DurableTurn.cancel() / heartbeat cancellation
+        // run this before fencing the attempt, so partial output is committed synchronously and
+        // model subscriptions are disposed without relying on the host calling core APIs.
+        String abortTurnId = frame.turn().turnId();
+        context.registerLocalAbort(
+                () -> io.agentscope.core.journal.RecordedModels.cancelTurn(abortTurnId));
         var runtimeContext =
                 RuntimeContext.builder()
                         .userId(frame.definition().key().session().namespace())
@@ -595,11 +601,43 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 agent.stream(List.copyOf(input), runtimeContext)
                         .doOnNext(
                                 event -> publishResultMetadata(context, log, runtimeContext, event))
+                        // 真正中断 ReAct 内部循环：只取消外层 Flux 时，模型 HTTP 流仍会继续。
+                        .doOnCancel(
+                                () -> {
+                                    if (agent instanceof io.agentscope.core.agent.AgentBase base) {
+                                        base.interrupt();
+                                    }
+                                })
+                        // Turn 取消后立即中断 agent 流；否则模型会一直读到自然结束，
+                        // RecordedModels 也走 completed 而不是 cancelled，半截文本不会提交。
+                        // kill-switch 下沉到框架层，不依赖宿主调用 cancelTurn：这样即便宿主的
+                        // turn 注册表漏掉在飞订阅，或 stop 之后又有新订阅登记，也能在 200ms
+                        // 内一次性 dispose 并尝试同步落盘。宿主的同步调用（在 stopped 置位
+                        // 之前）仍然是成功落盘的主路径，这里是兜底，二者互补。
+                        .takeUntilOther(
+                                Flux.interval(Duration.ofMillis(200))
+                                        .filter(
+                                                ignored -> {
+                                                    if (!context.cancelled()) return false;
+                                                    io.agentscope.core.journal.RecordedModels
+                                                            .cancelTurn(turnId);
+                                                    return true;
+                                                })
+                                        .next()
+                                        .then())
                         .blockLast();
             } finally {
                 log.flushQueuedResultMetadata(runtimeContext.getTurnId());
             }
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            // takeUntil cancels the agent stream; RunControl.guard turns that into a
+            // CancellationException (a RuntimeException, not a DurableException). Return normally
+            // so DurableRuntime settles CANCELLED via cancellationRequested instead of treating it
+            // as an invalid native failure and retrying. Only swallow it for a cancelled Turn.
+            if (context.cancelled()) return;
+            throw cancelled;
         } catch (DurableException failure) {
+            if (context.cancelled()) return;
             throw failure;
         } catch (RuntimeException failure) {
             // Use Core's provider-aware classification (429/5xx, transport/timeouts). The

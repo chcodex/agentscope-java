@@ -43,11 +43,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.FluxSink;
 
 class RecordedModelRequestsTest {
     private static final GenerateOptions OPTIONS =
@@ -100,7 +102,11 @@ class RecordedModelRequestsTest {
                     new InMemoryThreadJournalStore()
                             .open(new ThreadKey("u", "a", "s", "main"), null);
             log = spyLog ? spy(stored) : stored;
-            recorder = new InvocationRecorder(log, "turn", "run", null);
+            // A unique turn id keeps the kill-switch registry isolated across tests: cancelTurn
+            // remembers a cancelled turn briefly, so reusing an id would dispose the next test's
+            // subscription.
+            recorder =
+                    new InvocationRecorder(log, "turn-" + java.util.UUID.randomUUID(), "run", null);
             var state = AgentState.builder().sessionId("s").threadId("main").build();
             context =
                     RuntimeContext.builder().put(InvocationRecorder.CONTEXT_KEY, recorder).build();
@@ -159,6 +165,96 @@ class RecordedModelRequestsTest {
             assertEquals("provider_attempts", logical.get("requestObservation"));
             assertEquals(2, logical.get("observedRequests"));
             assertEquals(5, ((Map<?, ?>) logical.get("usage")).get("outputTokens"));
+        }
+    }
+
+    @Test
+    void cancelledCallCommitsPartialAssistantText() {
+        try (var fixture = new Fixture(false)) {
+            var sinkRef = new AtomicReference<FluxSink<ChatResponse>>();
+            var stream = Flux.<ChatResponse>create(sinkRef::set);
+            var disposable =
+                    RecordedModels.wrap(model(() -> stream, false), fixture.context, "chat").stream(
+                                    List.of(), List.of(), OPTIONS)
+                            .subscribe();
+            waitUntil(() -> sinkRef.get() != null);
+            sinkRef.get()
+                    .next(
+                            ChatResponse.builder()
+                                    .content(List.of(TextBlock.builder().text("半截回答").build()))
+                                    .build());
+            disposable.dispose();
+            waitUntil(
+                    () ->
+                            fixture.facts("message/assistant").stream()
+                                    .anyMatch(e -> Boolean.TRUE.equals(e.data().get("partial"))));
+            assertEquals(
+                    1,
+                    fixture.facts("message/assistant").stream()
+                            .filter(e -> Boolean.TRUE.equals(e.data().get("partial")))
+                            .count());
+            var partial =
+                    fixture.facts("message/assistant").stream()
+                            .filter(e -> Boolean.TRUE.equals(e.data().get("partial")))
+                            .findFirst()
+                            .orElseThrow()
+                            .data();
+            assertTrue(partial.get("modelCallId") != null);
+            var message = (Map<?, ?>) partial.get("message");
+            var content = (List<?>) message.get("content");
+            assertEquals("半截回答", ((Map<?, ?>) content.get(0)).get("text"));
+            var checkpoint =
+                    fixture.facts("state/checkpoint").stream()
+                            .filter(e -> "partial-on-cancel".equals(e.data().get("reason")))
+                            .findFirst()
+                            .orElseThrow();
+            assertTrue(String.valueOf(checkpoint.data().get("stateJson")).contains("半截回答"));
+            // 半截消息必须同步进 AgentState，重建上下文时模型才看得到。
+            assertTrue(
+                    fixture.context.getAgentState().getContext().stream()
+                            .anyMatch(
+                                    m ->
+                                            m.getId().startsWith("partial:")
+                                                    && m.getTextContent().contains("半截回答")));
+        }
+    }
+
+    @Test
+    void cancelTurnCommitsPartialAssistantTextSynchronously() {
+        try (var fixture = new Fixture(false)) {
+            var sinkRef = new AtomicReference<FluxSink<ChatResponse>>();
+            var stream = Flux.<ChatResponse>create(sinkRef::set);
+            RecordedModels.wrap(model(() -> stream, false), fixture.context, "chat").stream(
+                            List.of(), List.of(), OPTIONS)
+                    .subscribe();
+            waitUntil(() -> sinkRef.get() != null);
+            sinkRef.get()
+                    .next(
+                            ChatResponse.builder()
+                                    .content(List.of(TextBlock.builder().text("同步半截").build()))
+                                    .build());
+
+            // kill-switch 必须在返回前落盘：真实 stop 紧接着会置 stopped 并 interrupt worker，
+            // 那时 HarnessContext.check() 会拒绝一切 journal 写入。
+            RecordedModels.cancelTurn(fixture.recorder.turnId());
+
+            assertEquals(
+                    1,
+                    fixture.facts("message/assistant").stream()
+                            .filter(e -> Boolean.TRUE.equals(e.data().get("partial")))
+                            .count());
+            var partial =
+                    fixture.facts("message/assistant").stream()
+                            .filter(e -> Boolean.TRUE.equals(e.data().get("partial")))
+                            .findFirst()
+                            .orElseThrow()
+                            .data();
+            var message = (Map<?, ?>) partial.get("message");
+            var content = (List<?>) message.get("content");
+            assertEquals("同步半截", ((Map<?, ?>) content.get(0)).get("text"));
+            assertTrue(
+                    fixture.facts("state/checkpoint").stream()
+                            .anyMatch(e -> "partial-on-cancel".equals(e.data().get("reason"))));
         }
     }
 
@@ -226,5 +322,18 @@ class RecordedModelRequestsTest {
             assertEquals("model/request_started".equals(rejectedType) ? 0 : 1, calls.get());
             assertEquals(1, rejected.get());
         }
+    }
+
+    private static void waitUntil(java.util.function.BooleanSupplier condition) {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        assertTrue(condition.getAsBoolean(), "condition not met within 5s");
     }
 }

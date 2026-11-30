@@ -37,6 +37,7 @@ public final class HarnessContext {
     private final AtomicBoolean stopped;
     private final LiveEvents liveEvents;
     private final BooleanSupplier draining;
+    private final java.util.function.Consumer<Runnable> localAbortSink;
     private final String invocationRequest = UUID.randomUUID().toString();
     private RunView invocation;
     private Frame cachedFrame;
@@ -51,7 +52,7 @@ public final class HarnessContext {
 
     HarnessContext(
             SessionBackend backend, Lease lease, AtomicBoolean stopped, LiveEvents liveEvents) {
-        this(backend, lease, stopped, liveEvents, () -> false);
+        this(backend, lease, stopped, liveEvents, () -> false, abort -> {});
     }
 
     HarnessContext(
@@ -60,11 +61,27 @@ public final class HarnessContext {
             AtomicBoolean stopped,
             LiveEvents liveEvents,
             BooleanSupplier draining) {
+        this(backend, lease, stopped, liveEvents, draining, abort -> {});
+    }
+
+    HarnessContext(
+            SessionBackend backend,
+            Lease lease,
+            AtomicBoolean stopped,
+            LiveEvents liveEvents,
+            BooleanSupplier draining,
+            java.util.function.Consumer<Runnable> localAbortSink) {
         this.backend = Objects.requireNonNull(backend);
         this.lease = Objects.requireNonNull(lease);
         this.stopped = Objects.requireNonNull(stopped);
         this.liveEvents = Objects.requireNonNull(liveEvents);
         this.draining = Objects.requireNonNull(draining);
+        this.localAbortSink = Objects.requireNonNull(localAbortSink);
+    }
+
+    /** Register the adapter's local stop hook; the runtime runs it before fencing the attempt. */
+    public void registerLocalAbort(Runnable abort) {
+        localAbortSink.accept(abort);
     }
 
     public Lease lease() {
@@ -111,6 +128,17 @@ public final class HarnessContext {
     public Wakeups wakeups() {
         check();
         return backend.wakeups();
+    }
+
+    /** Whether the Turn has been cancelled; adapters poll this to stop native execution. */
+    public boolean cancelled() {
+        // cancelLocal 会设置 activeCall.stopped，这条路径比轮询 backend 更快也更可靠。
+        if (stopped.get()) return true;
+        try {
+            return backend.turn(lease.thread(), lease.turnId()).cancellationRequested();
+        } catch (RuntimeException error) {
+            return true;
+        }
     }
 
     public Frame frame() {
@@ -213,6 +241,12 @@ public final class HarnessContext {
             // The commit changes Turn revision, signals and possibly the checkpoint.
             refreshFrame();
         }
+    }
+
+    /** Forget committed Steps' text/thinking previews; tool output previews stay. */
+    public void clearLiveMessages() {
+        check();
+        liveEvents.clearMessages(lease.thread().session(), lease.thread().threadId());
     }
 
     /**

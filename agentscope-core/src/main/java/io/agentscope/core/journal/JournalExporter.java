@@ -29,6 +29,11 @@ public final class JournalExporter {
         drain(sink.maxEventsPerDrain());
     }
 
+    /** Pushes sink-buffered events to the store; see {@link JournalExportSink#flush()}. */
+    public synchronized void flush() {
+        sink.flush();
+    }
+
     /**
      * Drains a bounded committed prefix, retaining the same durable acknowledgement rules.
      *

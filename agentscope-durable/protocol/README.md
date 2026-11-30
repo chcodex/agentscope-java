@@ -312,7 +312,7 @@ rejected rather than silently upgraded.
 ## Public content, events, and replay
 
 AgentScope accepts a plain string or structured
-`{"schemaVersion":"1","content":[...]}` input. Content supports text, image,
+`{"schemaVersion":"1","content":[...]}` input. Content supports text, thinking, image,
 audio, and video. Media sources are URLs with optional MIME type, or base64 data
 with a required MIME type. Arbitrary native objects are not accepted as prompts.
 

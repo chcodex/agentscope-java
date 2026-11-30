@@ -51,6 +51,109 @@ class DurableAguiEventAdapterTest {
     }
 
     @Test
+    void committedReasoningPrecedesItsOwnAnswerText() {
+        // A reconnect replays committed frames in order, so the Step's reasoning must arrive
+        // before the answer it belongs to; otherwise the client shows the thinking under text
+        // that the committed backlog already delivered.
+        var events =
+                adapter.committed(
+                        committed(
+                                "message.completed",
+                                "run",
+                                "step-1",
+                                Map.of(
+                                        "messageId",
+                                        "message-1",
+                                        "message",
+                                        Map.of(
+                                                "schemaVersion",
+                                                "1",
+                                                "messageId",
+                                                "message-1",
+                                                "role",
+                                                "assistant",
+                                                "content",
+                                                List.of(
+                                                        Map.of(
+                                                                "type",
+                                                                "thinking",
+                                                                "thinking",
+                                                                "weigh options"),
+                                                        Map.of(
+                                                                "type", "text", "text",
+                                                                "answer"))))));
+
+        var kinds = events.stream().map(event -> event.getClass().getSimpleName()).toList();
+        assertEquals(
+                List.of(
+                        "ReasoningMessageStart",
+                        "ReasoningMessageContent",
+                        "ReasoningMessageEnd",
+                        "TextMessageStart",
+                        "TextMessageContent",
+                        "TextMessageEnd"),
+                kinds);
+        assertEquals("weigh options", ((AguiEvent.ReasoningMessageContent) events.get(1)).delta());
+        assertEquals("answer", ((AguiEvent.TextMessageContent) events.get(4)).delta());
+    }
+
+    @Test
+    void liveThinkingIsNotRepeatedByItsCommittedTwin() {
+        // One connection receives the live preview and then the committed message for the same
+        // Step. Both carry the same reasoning id, so replaying the committed copy would render a
+        // second thinking bubble.
+        String step = "step";
+        String reasoningId = "thinking:" + DurableJson.hash(List.of("turn", "thinking", step));
+        var live =
+                adapter.map(
+                        new SessionStreamEvent.EventDelta(
+                                "evt",
+                                EventDeltaType.MESSAGE,
+                                "evt",
+                                "main",
+                                "turn",
+                                "run",
+                                step,
+                                DurableJson.value(
+                                        Map.of(
+                                                "messageId",
+                                                reasoningId,
+                                                "reasoning",
+                                                true,
+                                                "text",
+                                                "weigh"))));
+        assertInstanceOf(AguiEvent.ReasoningMessageStart.class, live.get(0));
+
+        var committed =
+                adapter.committed(
+                        committed(
+                                "message.completed",
+                                "run",
+                                step,
+                                Map.of(
+                                        "messageId",
+                                        "message-1",
+                                        "message",
+                                        Map.of(
+                                                "schemaVersion",
+                                                "1",
+                                                "messageId",
+                                                "message-1",
+                                                "role",
+                                                "assistant",
+                                                "content",
+                                                List.of(
+                                                        Map.of(
+                                                                "type",
+                                                                "thinking",
+                                                                "thinking",
+                                                                "weigh"))))));
+        assertTrue(
+                committed.stream().noneMatch(e -> e instanceof AguiEvent.ReasoningMessageStart),
+                "thinking already delivered live must not be replayed by its committed twin");
+    }
+
+    @Test
     void committedMessageWithoutLivePreviewStillFormsACompleteLifecycle() {
         var events = adapter.committed(completed("message-2", "complete"));
         assertInstanceOf(AguiEvent.TextMessageStart.class, events.get(0));

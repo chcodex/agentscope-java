@@ -60,6 +60,24 @@ public final class DurableAguiEventAdapter {
     private final Set<String> messages = new HashSet<>();
     private final Map<String, StringBuilder> messageText = new HashMap<>();
     private final Set<String> reasoningMessages = new HashSet<>();
+
+    /** Live reasoning text already delivered per id, so a committed copy can top up a partial. */
+    private final Map<String, StringBuilder> reasoningText = new HashMap<>();
+
+    /**
+     * Reasoning ids already delivered on this connection, live or committed. The live preview and
+     * the committed message describe the same Step with the same id, so the second copy would
+     * render as a second thinking bubble.
+     */
+    private final Set<String> deliveredReasoning = new HashSet<>();
+
+    /**
+     * Reasoning ids already published from committed messages. Unlike {@link #reasoningMessages},
+     * this survives closing the bubble: the same Step's message can be committed twice
+     * (message/assistant and run/output), and the second one must not reopen the thinking.
+     */
+    private final Set<String> committedReasoning = new HashSet<>();
+
     private String openReasoning;
     private final Set<String> tools = new HashSet<>();
     private final Set<String> openToolCalls = new HashSet<>();
@@ -279,6 +297,11 @@ public final class DurableAguiEventAdapter {
         messages.clear();
         messageText.clear();
         reasoningMessages.clear();
+        reasoningText.clear();
+        // Reasoning dedup is connection-scoped; clear it with the Run so a later step under a
+        // reused id (e.g. retry after this Run) is not suppressed by stale state.
+        deliveredReasoning.clear();
+        committedReasoning.clear();
         openReasoning = null;
         tools.clear();
         openToolCalls.clear();
@@ -290,6 +313,9 @@ public final class DurableAguiEventAdapter {
         messages.clear();
         messageText.clear();
         reasoningMessages.clear();
+        reasoningText.clear();
+        deliveredReasoning.clear();
+        committedReasoning.clear();
         openReasoning = null;
         tools.clear();
         openToolCalls.clear();
@@ -337,6 +363,7 @@ public final class DurableAguiEventAdapter {
         String messageId = data.required("messageId").asText();
         if (data.path("reasoning").asBoolean(false)) {
             if (!reasoningMessages.add(messageId)) return List.of();
+            deliveredReasoning.add(messageId);
             var result = new ArrayList<AguiEvent>();
             closeReasoning(threadId, runId, result);
             openReasoning = messageId;
@@ -370,9 +397,13 @@ public final class DurableAguiEventAdapter {
         String messageId = data.required("messageId").asText();
         String text = data.path("text").asText();
         if (data.path("reasoning").asBoolean(false)) {
+            // A committed copy already delivered the complete thinking; a later live delta is the
+            // same reading, so emitting it would duplicate the bubble.
+            if (committedReasoning.contains(messageId)) return List.of();
             var result = new ArrayList<AguiEvent>();
             if (!reasoningMessages.contains(messageId))
                 result.addAll(startMessage(threadId, runId, data));
+            reasoningText.computeIfAbsent(messageId, key -> new StringBuilder()).append(text);
             result.add(new AguiEvent.ReasoningMessageContent(threadId, runId, messageId, text));
             return List.copyOf(result);
         }
@@ -391,6 +422,55 @@ public final class DurableAguiEventAdapter {
         String messageId = event.data().required("messageId").asText();
         String text = text(message.required("content"));
         var result = new ArrayList<AguiEvent>();
+        // The committed message carries the Step's reasoning, so a reconnect replays thinking in
+        // its original position (before the answer) instead of appending it after the text that
+        // the committed backlog already delivered.
+        String thinking = thinking(message.required("content"));
+        if (!thinking.isEmpty() && event.stepId() != null) {
+            String reasoningId = thinkingMessageId(event.turnId(), event.stepId());
+            // A committed message can appear twice (message/assistant and run/output); deliver the
+            // thinking once. Unlike a plain "already delivered" skip, a live preview may have been
+            // cut short by stop: top up the missing suffix so the client sees the full text.
+            if (committedReasoning.add(reasoningId)) {
+                deliveredReasoning.add(reasoningId);
+                String preview =
+                        reasoningText.containsKey(reasoningId)
+                                ? reasoningText.get(reasoningId).toString()
+                                : "";
+                if (preview.isEmpty()) {
+                    // No live preview on this connection: replay the complete thinking.
+                    reasoningMessages.add(reasoningId);
+                    openReasoning = reasoningId;
+                    result.add(
+                            new AguiEvent.ReasoningMessageStart(
+                                    event.threadId(), event.runId(), reasoningId, "reasoning"));
+                    result.add(
+                            new AguiEvent.ReasoningMessageContent(
+                                    event.threadId(), event.runId(), reasoningId, thinking));
+                } else if (thinking.startsWith(preview) && thinking.length() > preview.length()) {
+                    // Live stopped mid-thinking: send only the missing suffix on the same bubble.
+                    result.add(
+                            new AguiEvent.ReasoningMessageContent(
+                                    event.threadId(),
+                                    event.runId(),
+                                    reasoningId,
+                                    thinking.substring(preview.length())));
+                } else if (!thinking.equals(preview)) {
+                    // Live preview diverged from the committed text (retry/replay with different
+                    // content). The committed copy is authoritative: replay it in full under a
+                    // fresh bubble so the client never keeps a partial/incorrect thinking.
+                    closeReasoning(event.threadId(), event.runId(), result);
+                    reasoningMessages.add(reasoningId);
+                    openReasoning = reasoningId;
+                    result.add(
+                            new AguiEvent.ReasoningMessageStart(
+                                    event.threadId(), event.runId(), reasoningId, "reasoning"));
+                    result.add(
+                            new AguiEvent.ReasoningMessageContent(
+                                    event.threadId(), event.runId(), reasoningId, thinking));
+                }
+            }
+        }
         closeReasoning(event.threadId(), event.runId(), result);
         // A tool-only assistant turn carries no visible text. Opening a text message here would
         // leave an empty bubble; the tool card is emitted by tool.call.updated instead. If a
@@ -463,6 +543,25 @@ public final class DurableAguiEventAdapter {
         messages.remove(messageId);
         messageText.remove(messageId);
         return List.copyOf(result);
+    }
+
+    /** Concatenated reasoning content of one committed message, in order. */
+    private static String thinking(JsonNode content) {
+        var builder = new StringBuilder();
+        if (content == null || !content.isArray()) return "";
+        for (var block : content) {
+            if ("thinking".equals(block.path("type").asText()))
+                builder.append(block.path("thinking").asText(""));
+        }
+        return builder.toString();
+    }
+
+    /**
+     * Same id the live preview uses for a Step's reasoning, so a reconnect updates the bubble the
+     * client already showed instead of opening a second one.
+     */
+    private static String thinkingMessageId(String turnId, String stepId) {
+        return "thinking:" + DurableJson.hash(List.of(turnId, "thinking", stepId));
     }
 
     private static boolean isCompleteJson(String value) {
@@ -579,6 +678,7 @@ public final class DurableAguiEventAdapter {
 
     private static String text(JsonNode content) {
         var result = new StringBuilder();
+        if (content == null || !content.isArray()) return "";
         for (var block : content)
             if ("text".equals(block.path("type").asText()))
                 result.append(block.path("text").asText());
