@@ -325,14 +325,15 @@ public final class DurableAguiEventAdapter {
             event.data()
                     .path("interrupts")
                     .forEach(interaction -> interrupts.add(interrupt(interaction)));
-            terminal =
-                    new AguiEvent.RunFinished(
-                            event.threadId(),
-                            runId,
-                            null,
-                            interrupts.isEmpty()
-                                    ? null
-                                    : new AguiEvent.RunFinishedInterruptOutcome(interrupts));
+            AguiEvent.RunFinishedOutcome outcome;
+            if (!interrupts.isEmpty()) {
+                outcome = new AguiEvent.RunFinishedInterruptOutcome(interrupts);
+            } else if ("STOPPED".equals(status)) {
+                outcome = new AguiEvent.RunFinishedCancelledOutcome();
+            } else {
+                outcome = new AguiEvent.RunFinishedSuccessOutcome();
+            }
+            terminal = new AguiEvent.RunFinished(event.threadId(), runId, null, outcome);
         }
         result.add(terminal);
         runClosed = true;

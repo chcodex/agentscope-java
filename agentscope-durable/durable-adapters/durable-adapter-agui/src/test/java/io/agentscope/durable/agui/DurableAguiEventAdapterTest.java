@@ -255,7 +255,14 @@ class DurableAguiEventAdapterTest {
             var end = event("run.ended", "run", Map.of("status", status));
             var terminal = stream.committed(end).get(0);
             if ("FAILED".equals(status)) assertInstanceOf(AguiEvent.RunError.class, terminal);
-            else assertNull(assertInstanceOf(AguiEvent.RunFinished.class, terminal).outcome());
+            else if ("STOPPED".equals(status))
+                assertInstanceOf(
+                        AguiEvent.RunFinishedCancelledOutcome.class,
+                        assertInstanceOf(AguiEvent.RunFinished.class, terminal).outcome());
+            else
+                assertInstanceOf(
+                        AguiEvent.RunFinishedSuccessOutcome.class,
+                        assertInstanceOf(AguiEvent.RunFinished.class, terminal).outcome());
             for (String tail :
                     List.of(
                             "turn.succeeded",
