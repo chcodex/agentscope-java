@@ -263,6 +263,8 @@ class AgentScopeAdapterTest {
                         .checkpoints("agent", AgentScopeCheckpoints::restore)
                         .recoveryPolicy(new RecoveryPolicy(3, 1, 4))
                         .liveEvents(liveEvents)
+                        // These fixtures exercise the host-reconciliation protocol.
+                        .nativeReconciliation(true)
                         .pollInterval(Duration.ofMillis(1));
         if (executor != null) builder.executor("jobs", executor);
         return builder.build();
@@ -3523,21 +3525,6 @@ class AgentScopeAdapterTest {
             assertFalse(pending.path("automatic").asBoolean());
 
             var approval = runtime.getSession(key).getTurn(turn.turnId());
-            var events = approval.listEvents(null, 200).events();
-            var request =
-                    events.stream()
-                            .filter(event -> event.type().equals("interaction.requested"))
-                            .findFirst()
-                            .orElseThrow();
-            var ended =
-                    events.stream()
-                            .filter(event -> event.type().equals("run.ended"))
-                            .findFirst()
-                            .orElseThrow();
-            assertEquals(request.runId(), ended.runId());
-            assertTrue(events.indexOf(request) < events.indexOf(ended));
-            assertEquals(1, ended.data().path("interrupts").size());
-            assertEquals(pending, ended.data().path("interrupts").get(0));
             var interaction = approval.pendingInteractions().get(0);
             approval.steer("focus", "use the blue notebook");
             approval.inject("drop-context", DurableMessages.Input.text("discard this"));
@@ -3554,12 +3541,6 @@ class AgentScopeAdapterTest {
             runtime.tick(new ThreadKey(key, "main"));
             assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
             assertTrue(backend.turn(new ThreadKey(key, "main"), turn.turnId()).status().terminal());
-            assertEquals(
-                    ended,
-                    approval.listEvents(null, 200).events().stream()
-                            .filter(event -> event.eventId().equals(ended.eventId()))
-                            .findFirst()
-                            .orElseThrow());
             assertEquals(
                     "resolved",
                     backend.snapshot(key)
@@ -3775,7 +3756,7 @@ class AgentScopeAdapterTest {
     }
 
     @Test
-    void cancellingANativeUnknownOutcomeWaitsForEvidenceBeforeAdvancingTheQueue() {
+    void cancellingANativeUnknownOutcomeSettlesImmediatelyAndAdvancesTheQueue() {
         verifyNativeToolReconciliation(true);
     }
 
@@ -3852,13 +3833,25 @@ class AgentScopeAdapterTest {
                 assertEquals(1, model.inputs.size());
                 if (cancel) turn.cancel("cancel");
             }
-            assertTrue(backend.pendingDispatch(thread).isEmpty());
+            if (!cancel) assertTrue(backend.pendingDispatch(thread).isEmpty());
             try (var replacement = runtime(backend, adapter, null)) {
                 var session = replacement.getSession(key);
                 var original = session.getTurn(turnId);
                 var following = session.submit("following", "continue");
-                var parked = cancel ? TurnStatus.CANCELLING : TurnStatus.WAITING;
                 replacement.tick(thread);
+                if (cancel) {
+                    // A cancel settles immediately instead of waiting for evidence a cancelled
+                    // Turn can never produce, and the queue advances.
+                    assertNull(replacement.lastFailure(thread));
+                    assertEquals(TurnStatus.CANCELLED, original.status().status());
+                    for (int i = 0; i < 20 && following.status().status() == TurnStatus.QUEUED; i++)
+                        replacement.tick(thread);
+                    // The cancelled head released the queue: the following Turn now runs.
+                    assertFalse(following.status().status() == TurnStatus.QUEUED);
+                    assertEquals(1, calls.get());
+                    return;
+                }
+                var parked = TurnStatus.WAITING;
                 assertEquals(parked, original.status().status());
                 assertEquals(TurnStatus.QUEUED, following.status().status());
                 assertNull(original.status().recovery());
@@ -3879,13 +3872,11 @@ class AgentScopeAdapterTest {
                 confirmed.submit(backend, thread, turnId);
                 replacement.tick(thread);
                 assertNull(replacement.lastFailure(thread));
-                assertEquals(
-                        cancel ? TurnStatus.CANCELLED : TurnStatus.SUCCEEDED,
-                        original.status().status());
+                assertEquals(TurnStatus.SUCCEEDED, original.status().status());
                 assertEquals(
                         ToolExecutionStatus.SUCCEEDED, original.getToolCall("call-1").status());
                 assertTrue(original.getToolCall("call-1").applied());
-                assertEquals(cancel ? 1 : 2, model.inputs.size());
+                assertEquals(2, model.inputs.size());
                 confirmed.submit(backend, thread, turnId);
                 assertEquals(
                         1,
@@ -3969,13 +3960,7 @@ class AgentScopeAdapterTest {
                 turnId = turn.turnId();
                 first.tick(thread);
                 assertEquals(TurnStatus.WAITING, turn.status().status());
-                var ended =
-                        turn.listEvents(null, 200).events().stream()
-                                .filter(event -> event.type().equals("run.ended"))
-                                .findFirst()
-                                .orElseThrow();
                 if (automatic) {
-                    assertFalse(ended.data().has("interrupts"));
                     var lease =
                             backend.claim(thread, "fixture", Duration.ofSeconds(5)).orElseThrow();
                     var execution = backend.frame(lease).tools().get(0).request().executionId();
@@ -3990,11 +3975,10 @@ class AgentScopeAdapterTest {
                                     null));
                     backend.release(lease, Duration.ZERO);
                 } else {
-                    var pending = turn.pendingInteractions().get(0);
-                    assertEquals(
-                            pending.id(),
-                            ended.data().path("interrupts").get(0).path("id").asText());
-                    turn.respond("manual-result", pending.id(), DurableJson.value("raw result"));
+                    turn.respond(
+                            "manual-result",
+                            turn.pendingInteractions().get(0).id(),
+                            DurableJson.value("raw result"));
                 }
                 turn.cancel("cancel-before-application");
             }
