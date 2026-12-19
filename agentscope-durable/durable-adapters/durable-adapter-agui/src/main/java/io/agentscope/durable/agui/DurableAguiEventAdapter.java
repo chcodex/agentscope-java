@@ -41,6 +41,7 @@ public final class DurableAguiEventAdapter {
     private final Set<String> messages = new HashSet<>();
     private final Map<String, StringBuilder> messageText = new HashMap<>();
     private final Set<String> tools = new HashSet<>();
+    private boolean runClosed;
 
     /** Steps started on this connection, so a replayed END can open its missing START first. */
     private final Set<String> steps = new HashSet<>();
@@ -92,6 +93,7 @@ public final class DurableAguiEventAdapter {
         Objects.requireNonNull(event);
         if (event instanceof SessionStreamEvent.Committed committed)
             return committed(committed.event());
+        if (runClosed) return List.of();
         if (event instanceof SessionStreamEvent.PreviewStarted preview) {
             if (preview.previewType() != EventDeltaType.MESSAGE) return List.of();
             return startMessage(
@@ -142,9 +144,13 @@ public final class DurableAguiEventAdapter {
         Objects.requireNonNull(event);
         String threadId = event.threadId();
         String runId = event.runId();
+        if ("run.started".equals(event.type())) {
+            var start = new AguiEvent.RunStarted(threadId, require(runId, "runId"));
+            runClosed = false;
+            return List.of(start);
+        }
+        if (runClosed) return List.of();
         return switch (event.type()) {
-            case "run.started" ->
-                    List.of(new AguiEvent.RunStarted(threadId, require(runId, "runId")));
             case "run.ended" -> runEnded(event);
             case "step.started" -> stepStarted(event);
             case "step.ended" -> stepEnded(event);
@@ -179,6 +185,7 @@ public final class DurableAguiEventAdapter {
 
     List<AguiEvent> live(LiveEvent event) {
         Objects.requireNonNull(event);
+        if (runClosed) return List.of();
         String threadId = event.threadId();
         if (ToolOutputDelta.TYPE.equals(event.type()))
             return toolPreview(
@@ -324,13 +331,13 @@ public final class DurableAguiEventAdapter {
     }
 
     private List<AguiEvent> runEnded(PublicEvent event) {
+        String runId = require(event.runId(), "runId");
         String status = event.data().path("status").asText();
         // A parked Run reports STOPPED before turn.waiting; that end is not terminal and must not
         // close the AG-UI stream. turn.waiting carries the interrupts.
         if ("STOPPED".equals(status)
                 && PARKED_RUN_REASONS.contains(event.data().path("reason").asText()))
             return List.of();
-        String runId = require(event.runId(), "runId");
         if (!finishedRuns.add(runId)) return List.of();
         var result = new ArrayList<AguiEvent>();
         closeReasoning(event.threadId(), runId, result);
@@ -341,16 +348,25 @@ public final class DurableAguiEventAdapter {
                             runId,
                             event.data().path("reason").asText("Durable Run failed"),
                             status));
-            return List.copyOf(result);
+        } else {
+            var interrupts = new ArrayList<AguiEvent.Interrupt>();
+            event.data()
+                    .path("interrupts")
+                    .forEach(interaction -> interrupts.add(interrupt(interaction)));
+            AguiEvent.RunFinishedOutcome outcome;
+            if (!interrupts.isEmpty()) {
+                outcome = new AguiEvent.RunFinishedInterruptOutcome(interrupts);
+            } else if ("STOPPED".equals(status)) {
+                outcome = new AguiEvent.RunFinishedCancelledOutcome();
+            } else {
+                outcome = new AguiEvent.RunFinishedSuccessOutcome();
+            }
+            result.add(new AguiEvent.RunFinished(event.threadId(), runId, null, outcome));
         }
-        result.add(
-                new AguiEvent.RunFinished(
-                        event.threadId(),
-                        runId,
-                        null,
-                        "STOPPED".equals(status)
-                                ? new AguiEvent.RunFinishedCancelledOutcome()
-                                : new AguiEvent.RunFinishedSuccessOutcome()));
+        runClosed = true;
+        messages.clear();
+        messageText.clear();
+        tools.clear();
         return List.copyOf(result);
     }
 
